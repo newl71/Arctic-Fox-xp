@@ -1,0 +1,117 @@
+# Draft GitHub Actions workflow: build Arctic Fox (rmottola/Arctic-Fox) for 32-bit Windows.
+# UNTESTED first iteration. Put it in your own (public) repo as
+#   .github/workflows/build-arctic-fox-xp.yml
+# then Actions -> "Build Arctic Fox" -> Run workflow.
+# The Arctic Fox sources are checked out directly, so no fork is needed.
+# Logs are uploaded even when the build fails, so failures can be diagnosed.
+name: Build Arctic Fox
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Arctic-Fox branch, tag or commit"
+        default: "dev"
+      jobs:
+        description: "Parallel make jobs"
+        default: "4"
+
+jobs:
+  build:
+    runs-on: windows-2019
+    timeout-minutes: 355          # GitHub limit is 6 h per job
+    steps:
+      - name: Checkout Arctic Fox
+        uses: actions/checkout@v4
+        with:
+          repository: rmottola/Arctic-Fox
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+
+      - name: Probe installed toolchain
+        shell: pwsh
+        run: |
+          Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio" -ErrorAction SilentlyContinue | Format-Table Name
+          Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Tools\MSVC" -ErrorAction SilentlyContinue | Format-Table Name
+          Get-ChildItem "C:\Program Files (x86)\Microsoft SDKs\Windows" -ErrorAction SilentlyContinue | Format-Table Name
+          Get-ChildItem "C:\Program Files (x86)\Windows Kits" -ErrorAction SilentlyContinue | Format-Table Name
+
+      - name: Add Visual Studio components (v141 tools, Windows XP support)
+        shell: pwsh
+        run: |
+          $vs   = "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise"
+          $inst = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vs_installer.exe"
+          $p = Start-Process -FilePath $inst -Wait -PassThru -ArgumentList @(
+            'modify', '--installPath', "`"$vs`"",
+            '--add', 'Microsoft.VisualStudio.Component.VC.v141.x86.x64',
+            '--add', 'Microsoft.VisualStudio.ComponentGroup.NativeDesktop.WinXP',
+            '--quiet', '--norestart', '--nocache')
+          Write-Host "vs_installer exit code: $($p.ExitCode)"
+
+      - name: MSVC environment (x86, v141 toolset)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+          toolset_version: "14.1"
+
+      - name: Install MozillaBuild 2.2.0
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://ftp.mozilla.org/pub/mozilla/libraries/win32/MozillaBuildSetup-2.2.0.exe" -OutFile mb.exe
+          Start-Process .\mb.exe -ArgumentList "/S","/D=C:\mozilla-build" -Wait
+          Get-ChildItem C:\mozilla-build | Format-Table Name
+
+      - name: Write mozconfig and build script
+        shell: pwsh
+        run: |
+          @"
+          mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/../obj-win32
+          mk_add_options MOZ_MAKE_FLAGS="-j${{ inputs.jobs }}"
+          ac_add_options --enable-application=browser
+          ac_add_options --target=i686-pc-mingw32
+          ac_add_options --host=i686-pc-mingw32
+          ac_add_options --enable-optimize
+          ac_add_options --disable-debug
+          ac_add_options --disable-tests
+          ac_add_options --disable-crashreporter
+          ac_add_options --disable-updater
+          ac_add_options --disable-maintenance-service
+          ac_add_options --disable-webrtc
+          "@ | Set-Content -Encoding ascii src\mozconfig
+
+          @"
+          #!/bin/bash
+          set -ex -o pipefail
+          cd "`$(cygpath -u "`$GITHUB_WORKSPACE")/src"
+          export MOZCONFIG="`$PWD/mozconfig"
+          python --version
+          ./mach build 2>&1 | tee ../build.log
+          ./mach package 2>&1 | tee ../package.log
+          "@ | Set-Content -Encoding ascii build.sh
+
+      - name: Build
+        shell: cmd
+        run: |
+          set MOZILLABUILD=C:\mozilla-build
+          set MSYSTEM=MINGW32
+          C:\mozilla-build\msys\bin\bash.exe --login "%GITHUB_WORKSPACE%\build.sh"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            build.log
+            package.log
+            obj-win32/config.log
+          if-no-files-found: ignore
+
+      - name: Upload package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arctic-fox-win32
+          path: obj-win32/dist/*.zip
+          if-no-files-found: warn
