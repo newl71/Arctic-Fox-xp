@@ -79,9 +79,10 @@ jobs:
           $vs = & $vswhere -latest -products '*' -property installationPath
           if (!$vs -or !(Test-Path $vs)) { throw 'Visual Studio installation not found on runner.' }
           Write-Host "Visual Studio: $vs"
-          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vs_installer.exe'
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
           if (!(Test-Path $installer)) { throw "Visual Studio Installer not found: $installer" }
-          $args = @('modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.v141.x86.x64', '--add', 'Microsoft.VisualStudio.ComponentGroup.NativeDesktop.WinXP', '--quiet', '--norestart', '--nocache', '--wait')
+          # setup.exe is the command-line installer; --wait is bootstrapper-only.
+          $args = @('modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.v141.x86.x64', '--add', 'Microsoft.VisualStudio.Component.WinXP', '--quiet', '--norestart', '--nocache')
           $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Visual Studio component installation failed: exit $($p.ExitCode)" }
           "VSINSTALLDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
