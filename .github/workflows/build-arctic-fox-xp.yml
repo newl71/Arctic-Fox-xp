@@ -88,11 +88,23 @@ jobs:
           "VSINSTALLDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') | Select-Object Name | Format-Table -AutoSize
 
-      - name: Set MSVC x86 environment (v141)
+      - name: Verify v141 toolset installation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = $env:VSINSTALLDIR
+          $msvcRoot = Join-Path $vs 'VC\Tools\MSVC'
+          Get-ChildItem $msvcRoot | Select-Object Name | Format-Table -AutoSize
+          $v141 = Get-ChildItem $msvcRoot -Directory | Where-Object { $_.Name -like '14.16.*' }
+          if (!$v141) {
+            throw 'MSVC v141 (14.16.x) was not installed. Check the Visual Studio component installation step.'
+          }
+
+      - name: Set MSVC x86 environment (v141 14.16)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
-          toolset: 14.1
+          toolset: 14.16
 
       - name: Install MozillaBuild 2.2.0
         shell: pwsh
