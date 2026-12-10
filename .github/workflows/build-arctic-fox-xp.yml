@@ -1,25 +1,34 @@
-# Draft GitHub Actions workflow: build Arctic Fox (rmottola/Arctic-Fox) for 32-bit Windows.
-# UNTESTED first iteration. Put it in your own (public) repo as
-#   .github/workflows/build-arctic-fox-xp.yml
-# then Actions -> "Build Arctic Fox" -> Run workflow.
-# The Arctic Fox sources are checked out directly, so no fork is needed.
-# Logs are uploaded even when the build fails, so failures can be diagnosed.
-name: Build Arctic Fox
+# Experimental GitHub Actions workflow for a 32-bit Windows XP-targeted
+# Arctic Fox build. This is a toolchain/CI adaptation, not a verified build.
+name: Build Arctic Fox XP
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Arctic-Fox branch, tag or commit"
+        description: "Arctic-Fox branch, tag or commit to build"
+        required: true
+        type: string
         default: "dev"
       jobs:
         description: "Parallel make jobs"
+        required: true
+        type: choice
+        options:
+          - "2"
+          - "4"
+          - "6"
         default: "4"
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: windows-2019
-    timeout-minutes: 355          # GitHub limit is 6 h per job
+    # windows-2019 was retired; windows-2022 is the pinned supported image.
+    runs-on: windows-2022
+    timeout-minutes: 355
+
     steps:
       - name: Checkout Arctic Fox
         uses: actions/checkout@v4
@@ -29,45 +38,58 @@ jobs:
           path: src
           fetch-depth: 1
 
-      - name: Probe installed toolchain
+      - name: Locate Visual Studio and install XP build components
         shell: pwsh
         run: |
-          Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio" -ErrorAction SilentlyContinue | Format-Table Name
-          Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Tools\MSVC" -ErrorAction SilentlyContinue | Format-Table Name
-          Get-ChildItem "C:\Program Files (x86)\Microsoft SDKs\Windows" -ErrorAction SilentlyContinue | Format-Table Name
-          Get-ChildItem "C:\Program Files (x86)\Windows Kits" -ErrorAction SilentlyContinue | Format-Table Name
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (!(Test-Path $vswhere)) { throw "vswhere.exe not found: $vswhere" }
 
-      - name: Add Visual Studio components (v141 tools, Windows XP support)
-        shell: pwsh
-        run: |
-          $vs   = "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise"
-          $inst = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vs_installer.exe"
-          $p = Start-Process -FilePath $inst -Wait -PassThru -ArgumentList @(
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (!$vs -or !(Test-Path $vs)) { throw 'Visual Studio installation not found on runner.' }
+          Write-Host "Visual Studio: $vs"
+
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vs_installer.exe'
+          if (!(Test-Path $installer)) { throw "Visual Studio Installer not found: $installer" }
+
+          $args = @(
             'modify', '--installPath', "`"$vs`"",
             '--add', 'Microsoft.VisualStudio.Component.VC.v141.x86.x64',
             '--add', 'Microsoft.VisualStudio.ComponentGroup.NativeDesktop.WinXP',
-            '--quiet', '--norestart', '--nocache')
-          Write-Host "vs_installer exit code: $($p.ExitCode)"
+            '--quiet', '--norestart', '--nocache', '--wait'
+          )
+          $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Visual Studio component installation failed: exit $($p.ExitCode)" }
 
-      - name: MSVC environment (x86, v141 toolset)
+          "VSINSTALLDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') | Select-Object Name | Format-Table -AutoSize
+
+      - name: Set MSVC x86 environment (v141)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
-          toolset_version: "14.1"
+          toolset: 14.1
 
       - name: Install MozillaBuild 2.2.0
         shell: pwsh
         run: |
-          Invoke-WebRequest "https://ftp.mozilla.org/pub/mozilla/libraries/win32/MozillaBuildSetup-2.2.0.exe" -OutFile mb.exe
-          Start-Process .\mb.exe -ArgumentList "/S","/D=C:\mozilla-build" -Wait
-          Get-ChildItem C:\mozilla-build | Format-Table Name
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://ftp.mozilla.org/pub/mozilla/libraries/win32/MozillaBuildSetup-2.2.0.exe'
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\MozillaBuildSetup.exe"
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP\MozillaBuildSetup.exe" -ArgumentList '/S','/D=C:\mozilla-build' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "MozillaBuild installer failed: exit $($p.ExitCode)" }
+          if (!(Test-Path 'C:\mozilla-build\msys\bin\bash.exe')) { throw 'MozillaBuild bash.exe was not installed where expected.' }
 
       - name: Write mozconfig and build script
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $jobs = '${{ inputs.jobs }}'
+          if ($jobs -notmatch '^(2|4|6)$') { throw "Invalid jobs value: $jobs" }
+
           @"
           mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/../obj-win32
-          mk_add_options MOZ_MAKE_FLAGS="-j${{ inputs.jobs }}"
+          mk_add_options MOZ_MAKE_FLAGS="-j$jobs"
           ac_add_options --enable-application=browser
           ac_add_options --target=i686-pc-mingw32
           ac_add_options --host=i686-pc-mingw32
@@ -78,40 +100,42 @@ jobs:
           ac_add_options --disable-updater
           ac_add_options --disable-maintenance-service
           ac_add_options --disable-webrtc
-          "@ | Set-Content -Encoding ascii src\mozconfig
+          "@ | Set-Content -Path src\mozconfig -Encoding ascii
 
-          @"
+          @'
           #!/bin/bash
-          set -ex -o pipefail
-          cd "`$(cygpath -u "`$GITHUB_WORKSPACE")/src"
-          export MOZCONFIG="`$PWD/mozconfig"
+          set -euo pipefail
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")/src"
+          export MOZCONFIG="$PWD/mozconfig"
           python --version
-          ./mach build 2>&1 | tee ../build.log
-          ./mach package 2>&1 | tee ../package.log
-          "@ | Set-Content -Encoding ascii build.sh
+          ./mach build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ./mach package 2>&1 | tee "$GITHUB_WORKSPACE/package.log"
+          '@ | Set-Content -Path build.sh -Encoding ascii
 
-      - name: Build
+      - name: Build and package
         shell: cmd
         run: |
           set MOZILLABUILD=C:\mozilla-build
           set MSYSTEM=MINGW32
           C:\mozilla-build\msys\bin\bash.exe --login "%GITHUB_WORKSPACE%\build.sh"
 
-      - name: Upload logs
+      - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: logs
+          name: arctic-fox-build-logs
+          if-no-files-found: warn
           path: |
             build.log
             package.log
             obj-win32/config.log
-          if-no-files-found: ignore
 
-      - name: Upload package
+      - name: Upload packaged browser
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: arctic-fox-win32
-          path: obj-win32/dist/*.zip
+          name: arctic-fox-win32-xp
           if-no-files-found: warn
+          path: |
+            obj-win32/dist/*.zip
+            obj-win32/dist/*.7z
