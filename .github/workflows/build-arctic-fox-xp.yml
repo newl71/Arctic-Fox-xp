@@ -1,5 +1,6 @@
 # Experimental GitHub Actions workflow for a 32-bit Windows XP-targeted
-# Arctic Fox build. This is a toolchain/CI adaptation, not a verified build.
+# Arctic Fox build. Source is prepared on Linux because the repository
+# contains filenames (for example a trailing colon) that Windows cannot check out.
 name: Build Arctic Fox XP
 
 on:
@@ -14,29 +15,60 @@ on:
         description: "Parallel make jobs"
         required: true
         type: choice
-        options:
-          - "2"
-          - "4"
-          - "6"
+        options: ["2", "4", "6"]
         default: "4"
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    # windows-2019 was retired; windows-2022 is the pinned supported image.
-    runs-on: windows-2022
-    timeout-minutes: 355
-
+  prepare-source:
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout Arctic Fox
-        uses: actions/checkout@v4
+      - name: Checkout Arctic Fox on Linux
+        uses: actions/checkout@v5
         with:
           repository: rmottola/Arctic-Fox
           ref: ${{ inputs.ref }}
           path: src
           fetch-depth: 1
+
+      # jit-test is not needed to compile/package the browser; tests are disabled
+      # in mozconfig. Removing it also avoids Windows-invalid test filenames.
+      - name: Remove Windows-incompatible test tree and archive source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          rm -rf src/js/src/jit-test
+          tar -czf arctic-fox-source.tar.gz -C src .
+          ls -lh arctic-fox-source.tar.gz
+
+      - name: Upload prepared source
+        uses: actions/upload-artifact@v5
+        with:
+          name: arctic-fox-source
+          path: arctic-fox-source.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: prepare-source
+    runs-on: windows-2022
+    timeout-minutes: 355
+    steps:
+      - name: Download prepared source
+        uses: actions/download-artifact@v5
+        with:
+          name: arctic-fox-source
+          path: source-artifact
+
+      - name: Extract source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path src | Out-Null
+          tar.exe -xzf source-artifact\arctic-fox-source.tar.gz -C src
+          if (!(Test-Path 'src\mach')) { throw 'Source archive did not contain mach.' }
 
       - name: Locate Visual Studio and install XP build components
         shell: pwsh
@@ -44,23 +76,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           if (!(Test-Path $vswhere)) { throw "vswhere.exe not found: $vswhere" }
-
           $vs = & $vswhere -latest -products '*' -property installationPath
           if (!$vs -or !(Test-Path $vs)) { throw 'Visual Studio installation not found on runner.' }
           Write-Host "Visual Studio: $vs"
-
           $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vs_installer.exe'
           if (!(Test-Path $installer)) { throw "Visual Studio Installer not found: $installer" }
-
-          $args = @(
-            'modify', '--installPath', "`"$vs`"",
-            '--add', 'Microsoft.VisualStudio.Component.VC.v141.x86.x64',
-            '--add', 'Microsoft.VisualStudio.ComponentGroup.NativeDesktop.WinXP',
-            '--quiet', '--norestart', '--nocache', '--wait'
-          )
+          $args = @('modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.v141.x86.x64', '--add', 'Microsoft.VisualStudio.ComponentGroup.NativeDesktop.WinXP', '--quiet', '--norestart', '--nocache', '--wait')
           $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Visual Studio component installation failed: exit $($p.ExitCode)" }
-
           "VSINSTALLDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') | Select-Object Name | Format-Table -AutoSize
 
@@ -86,7 +109,6 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $jobs = '${{ inputs.jobs }}'
           if ($jobs -notmatch '^(2|4|6)$') { throw "Invalid jobs value: $jobs" }
-
           @"
           mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/../obj-win32
           mk_add_options MOZ_MAKE_FLAGS="-j$jobs"
@@ -101,7 +123,6 @@ jobs:
           ac_add_options --disable-maintenance-service
           ac_add_options --disable-webrtc
           "@ | Set-Content -Path src\mozconfig -Encoding ascii
-
           @'
           #!/bin/bash
           set -euo pipefail
@@ -121,7 +142,7 @@ jobs:
 
       - name: Upload diagnostic logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: arctic-fox-build-logs
           if-no-files-found: warn
@@ -132,7 +153,7 @@ jobs:
 
       - name: Upload packaged browser
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: arctic-fox-win32-xp
           if-no-files-found: warn
